@@ -5,11 +5,11 @@ BEGIN;
 -- 1) HẠNG KHÁCH HÀNG & TIỆN ÍCH (MỞ RỘNG 18 TIỆN ÍCH)
 -- ===========================================================
 INSERT INTO TIER_CUSTOMER (TIER_CUS_ID, TIER_CUS_Name, TIER_CUS_Condition, TIER_CUS_Benefit, TIER_CUS_Discount) VALUES
-    ('TCR0000001', 'Đồng',       0,         'Hạng mặc định cho khách mới, tích lũy chi tiêu tự động',                0.00),
-    ('TCR0000002', 'Bạc',        5000000,   'Giảm giá cơ bản, ưu tiên hỗ trợ nhận phòng khi cần',                    5.00),
-    ('TCR0000003', 'Vàng',       15000000,  'Giảm giá tốt hơn, ưu tiên xử lý nhanh và hỗ trợ linh hoạt',            10.00),
-    ('TCR0000004', 'Bạch kim',   30000000,  'Ưu tiên nâng hạng phòng miễn phí tùy tình trạng, hỗ trợ VIP',          15.00),
-    ('TCR0000005', 'Kim Cương',  60000000,  'Đặc quyền thượng lưu cao nhất, phục vụ riêng biệt 24/7',               20.00);
+    ('TCR0000001', 'Đồng',       0,         'Tích lũy tự động 100% chi tiêu từ hóa đơn lưu trú; Đặt phòng trực tuyến giữ chỗ 15 phút; Đồng bộ lịch sử thuê phòng tại quầy qua CCCD; Hỗ trợ tư vấn đặt phòng & lễ tân 24/7', 0.00),
+    ('TCR0000002', 'Bạc',        5000000,   'Ưu tiên hỗ trợ thủ tục nhận phòng nhanh tại quầy; Ưu tiên tiếp nhận yêu cầu dịch vụ tại phòng; Nhận thông báo sớm các chương trình ưu đãi Lễ, Tết', 5.00),
+    ('TCR0000003', 'Vàng',       15000000,  'Ưu tiên bố trí phòng tầng cao hoặc tầm nhìn đẹp; Hỗ trợ linh hoạt điều chỉnh lịch lưu trú theo tình trạng phòng; Ưu tiên phục vụ ẩm thực và tiện ích tại phòng', 10.00),
+    ('TCR0000004', 'Bạch kim',   30000000,  'Ưu tiên nâng hạng phòng miễn phí tùy tình trạng trống; Hỗ trợ nhận phòng sớm linh hoạt khi có phòng sẵn sàng; Đường dây chăm sóc hội viên VIP ưu tiên', 15.00),
+    ('TCR0000005', 'Kim Cương',  60000000,  'Phục vụ chuyên biệt 24/7 cho mọi kỳ nghỉ dưỡng; Ưu tiên tối đa khi đặt hạng Suite & Penthouse; Quà tặng chào mừng đặc quyền tại phòng khi Check-in', 20.00);
 
 INSERT INTO AMENITY (AMENITY_ID, AMENITY_Name) VALUES
     ('AME0000001', 'Wifi 6 tốc độ cao'),

@@ -22,7 +22,7 @@ public class TierCustomer {
     @Column(name = "TIER_CUS_Condition", nullable = false)
     private Double condition;
 
-    @Column(name = "TIER_CUS_Benefit", length = 255)
+    @Column(name = "TIER_CUS_Benefit", length = 500)
     private String benefit;
 
     @Column(name = "TIER_CUS_Discount", precision = 5, scale = 2)

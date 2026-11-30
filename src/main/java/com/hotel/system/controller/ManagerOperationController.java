@@ -1,6 +1,7 @@
 package com.hotel.system.controller;
 
 import com.hotel.system.entity.*;
+import com.hotel.system.entity.enums.RentalDetailStatus;
 import com.hotel.system.entity.enums.Role;
 import com.hotel.system.entity.enums.RoomStatus;
 import com.hotel.system.entity.enums.ServiceStatus;
@@ -507,17 +508,23 @@ public class ManagerOperationController {
 
         Map<String, Object> stats = new HashMap<>();
 
-        // 1. TRẠNG THÁI PHÒNG
+        // 1. TRẠNG THÁI CƠ SỞ VẬT CHẤT PHÒNG (Chỉ gồm 3 trạng thái vật lý: AVAILABLE, CLEANING, MAINTENANCE)
+        // Lịch khách lưu trú được quản lý độc lập ở bảng RentalDetail để đảm bảo đặt phòng online cho tương lai không bị khóa.
         List<Room> allRooms = roomRepository.findAll();
-        long available = allRooms.stream().filter(r -> "AVAILABLE".equals(r.getStatus().name())).count();
-        long occupied = allRooms.stream().filter(r -> "OCCUPIED".equals(r.getStatus().name())).count();
-        long cleaning = allRooms.stream().filter(r -> "CLEANING".equals(r.getStatus().name())).count();
-        long maintenance = allRooms.stream().filter(r -> "MAINTENANCE".equals(r.getStatus().name())).count();
-        stats.put("roomStatusCounts", Arrays.asList(available, occupied, cleaning, maintenance));
+        long available = allRooms.stream().filter(r -> r.getStatus() == RoomStatus.AVAILABLE).count();
+        long cleaning = allRooms.stream().filter(r -> r.getStatus() == RoomStatus.CLEANING).count();
+        long maintenance = allRooms.stream().filter(r -> r.getStatus() == RoomStatus.MAINTENANCE).count();
+        stats.put("roomStatusCounts", Arrays.asList(available, cleaning, maintenance));
 
-        // 2. THẺ KPI 
+        // 2. THẺ KPI (Tỷ lệ lấp đầy hiện tại tính từ các phòng đang có RentalDetail ở trạng thái CHECKED_IN / OVERDUE)
         long totalRooms = allRooms.size();
-        long occupancyRate = totalRooms > 0 ? (occupied * 100) / totalRooms : 0;
+        long occupiedNow = rentalDetailRepository.findAll().stream()
+                .filter(rd -> rd.getStatus() == RentalDetailStatus.CHECKED_IN || rd.getStatus() == RentalDetailStatus.OVERDUE)
+                .filter(rd -> rd.getRoom() != null)
+                .map(rd -> rd.getRoom().getId())
+                .distinct()
+                .count();
+        long occupancyRate = totalRooms > 0 ? (occupiedNow * 100) / totalRooms : 0;
         
         Double todayRevenue = billRepository.calculateTodayRevenue();
         Long arrivals = rentalDetailRepository.countTodayArrivals();

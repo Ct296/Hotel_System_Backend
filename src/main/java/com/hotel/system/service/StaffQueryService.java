@@ -63,11 +63,15 @@ public class StaffQueryService {
                         .anyMatch(d -> d.getStatus() == RentalDetailStatus.CHECKED_IN || d.getStatus() == RentalDetailStatus.OVERDUE))
                 .count();
 
-        long cleaningCount = roomRepository.findByStatus(RoomStatus.CLEANING).size();
+        /*
+         * LƯU Ý KIẾN TRÚC NGHIỆP VỤ:
+         * RoomStatus chỉ quản lý 3 trạng thái cơ sở vật chất của phòng (AVAILABLE, CLEANING, MAINTENANCE).
+         * Trạng thái khách đang lưu trú hoặc đặt trước tương lai được quản lý độc lập qua RentalDetail theo khung giờ,
+         * giúp phòng đang có khách ở hôm nay vẫn cho phép khách khác đặt online cho các ngày tiếp theo.
+         */
         long availableCount = roomRepository.findByStatus(RoomStatus.AVAILABLE).size();
+        long cleaningCount = roomRepository.findByStatus(RoomStatus.CLEANING).size();
         long maintenanceCount = roomRepository.findByStatus(RoomStatus.MAINTENANCE).size();
-        long totalRooms = roomRepository.count();
-        long busyCount = Math.max(0, totalRooms - availableCount - cleaningCount - maintenanceCount);
 
         return Map.of(
                 "pendingBookingCount", pendingCount,
@@ -75,7 +79,7 @@ public class StaffQueryService {
                 "checkedInCount", checkedInCount,
                 "checkedOutCount", cleaningCount,
                 "todayArrivalsList", todayArrivalsList,
-                "roomStatusCounts", List.of(availableCount, busyCount, cleaningCount, maintenanceCount),
+                "roomStatusCounts", List.of(availableCount, cleaningCount, maintenanceCount),
                 "rooms", roomRepository.findAllByOrderByNameAsc()
         );
     }

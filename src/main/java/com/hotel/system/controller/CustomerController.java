@@ -45,6 +45,7 @@ public class CustomerController {
     private final RoomRepository roomRepository;
     private final CustomerRepository customerRepository;
     private final RentalRepository rentalRepository;
+    private final TierCustomerRepository tierCustomerRepository;
     private final TierHistoryRepository tierHistoryRepository;
     private final ReviewRepository reviewRepository;
     private final BillRepository billRepository;
@@ -490,6 +491,7 @@ public class CustomerController {
         customerTierService.syncCustomerTierByBills(customerDetail);
 
         TierHistory currentTierHistory = tierHistoryRepository.findTopByCustomerIdAndEndDateIsNullOrderByStartDateDesc(currentUser.getId()).orElse(null);
+        List<TierCustomer> allTiers = tierCustomerRepository.findAllByOrderByConditionAsc();
 
         List<Rental> rentals = rentalRepository.findByCustomerId(currentUser.getId()).stream()
                 .sorted(Comparator.comparing(Rental::getRentDate, Comparator.nullsLast(Comparator.reverseOrder()))).toList();
@@ -504,7 +506,8 @@ public class CustomerController {
 
         return ResponseEntity.ok(Map.of(
             "currentUser", currentUser,
-            "currentTier", currentTierHistory != null ? currentTierHistory.getTierCustomer() : "Thành viên mới",
+            "currentTier", currentTierHistory != null && currentTierHistory.getTierCustomer() != null ? currentTierHistory.getTierCustomer() : "Thành viên mới",
+            "allTiers", allTiers,
             "rentals", rentals,
             "bills", bills,
             "payments", payments
