@@ -9,6 +9,8 @@ import com.hotel.system.entity.PriceRate;
 import com.hotel.system.entity.Rental;
 import com.hotel.system.entity.RentalDetail;
 import com.hotel.system.entity.RoomType;
+import com.hotel.system.entity.TierCustomer;
+import com.hotel.system.entity.TierHistory;
 import com.hotel.system.entity.Users;
 import com.hotel.system.entity.enums.BillType;
 import com.hotel.system.entity.enums.Role;
@@ -19,6 +21,8 @@ import com.hotel.system.repository.PaymentRepository;
 import com.hotel.system.repository.RentalRepository;
 import com.hotel.system.repository.RoomTypeRepository;
 import com.hotel.system.repository.ServiceRepository;
+import com.hotel.system.repository.TierCustomerRepository;
+import com.hotel.system.repository.TierHistoryRepository;
 import jakarta.servlet.http.HttpSession;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpEntity;
@@ -29,6 +33,7 @@ import org.springframework.http.ResponseEntity;
 import org.springframework.stereotype.Service;
 import org.springframework.web.client.RestTemplate;
 
+import java.math.BigDecimal;
 import java.text.DecimalFormat;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
@@ -38,8 +43,10 @@ import java.util.concurrent.ConcurrentHashMap;
 @Service
 public class ChatService {
 
+    private static final String SESSION_HISTORY_KEY = "ITHOTEL_CHAT_HISTORY";
+    private static final int MAX_HISTORY_TURNS = 6;
     private static final int MAX_MESSAGE_LENGTH = 500;
-    private static final int MAX_REQUESTS_PER_MINUTE = 10;
+    private static final int MAX_REQUESTS_PER_MINUTE = 12;
     private static final long RATE_LIMIT_WINDOW_MS = 60_000L;
     private static final DateTimeFormatter DATE_TIME_FORMATTER = DateTimeFormatter.ofPattern("dd/MM/yyyy HH:mm");
     private static final DecimalFormat MONEY_FORMAT = new DecimalFormat("#,##0");
@@ -50,6 +57,8 @@ public class ChatService {
     private final PaymentRepository paymentRepository;
     private final RoomTypeRepository roomTypeRepository;
     private final AppliedPeriodRepository appliedPeriodRepository;
+    private final TierCustomerRepository tierCustomerRepository;
+    private final TierHistoryRepository tierHistoryRepository;
 
     private final RestTemplate restTemplate;
     private final ObjectMapper objectMapper;
@@ -70,22 +79,32 @@ public class ChatService {
                        BillRepository billRepository,
                        PaymentRepository paymentRepository,
                        RoomTypeRepository roomTypeRepository,
-                       AppliedPeriodRepository appliedPeriodRepository) {
+                       AppliedPeriodRepository appliedPeriodRepository,
+                       TierCustomerRepository tierCustomerRepository,
+                       TierHistoryRepository tierHistoryRepository) {
         this.serviceRepository = serviceRepository;
         this.rentalRepository = rentalRepository;
         this.billRepository = billRepository;
         this.paymentRepository = paymentRepository;
         this.roomTypeRepository = roomTypeRepository;
         this.appliedPeriodRepository = appliedPeriodRepository;
+        this.tierCustomerRepository = tierCustomerRepository;
+        this.tierHistoryRepository = tierHistoryRepository;
         this.restTemplate = new RestTemplate();
         this.objectMapper = new ObjectMapper();
+    }
+
+    public void clearHistory(HttpSession session) {
+        if (session != null) {
+            session.removeAttribute(SESSION_HISTORY_KEY);
+        }
     }
 
     public String reply(String message, Users currentUser, HttpSession session) {
         String normalizedMessage = normalizeMessage(message);
 
         if (normalizedMessage == null || normalizedMessage.isBlank()) {
-            return "Bạn hãy nhập câu hỏi cụ thể, ví dụ: giá phòng, dịch vụ, chính sách cọc hoặc booking gần nhất của tôi.";
+            return "Bạn hãy nhập câu hỏi cụ thể, ví dụ: bảng giá phòng giờ & đêm, dịch vụ tại phòng, chính sách cọc hoặc đơn đặt gần nhất.";
         }
 
         if (normalizedMessage.length() > MAX_MESSAGE_LENGTH) {
@@ -93,33 +112,65 @@ public class ChatService {
         }
 
         if (!isAllowed(normalizedMessage)) {
-        return """
-                Mình là trợ lý ảo của ITHotel và chỉ cung cấp thông tin, hướng dẫn trong phạm vi dịch vụ của khách sạn.
-                Mình không thể thực hiện các lệnh hệ thống, chạy mã lệnh, hoặc thao tác thay bạn (đặt phòng, hủy phòng, thanh toán...).
-                Vui lòng thao tác trực tiếp trên website hoặc liên hệ Lễ tân nếu cần hỗ trợ nhé.
-                """;
+            return """
+                    Mình là trợ lý tư vấn thông tin của ITHotel nên không thể thực hiện thao tác nghiệp vụ thay bạn (đặt hộ, hủy hộ, hoàn tiền hay chạy lệnh hệ thống).
+                    Bạn có thể thao tác trực tiếp trên trang Đặt phòng / Hồ sơ cá nhân hoặc hỏi mình về bảng giá, quy định và hướng dẫn từng bước nhé!
+                    """.trim();
         }
 
         String rateLimitKey = resolveRateLimitKey(currentUser, session);
         if (!tryAcquire(rateLimitKey)) {
-            return "Bạn gửi câu hỏi hơi nhanh. Vui lòng chờ một chút rồi thử lại nhé.";
+            return "Bạn gửi tin nhắn hơi nhanh. Vui lòng đợi vài giây rồi thử lại nhé.";
         }
 
-        String ruleBased = tryRuleBasedReply(normalizedMessage, currentUser);
-        if (ruleBased != null && !ruleBased.isBlank()) {
-            return ruleBased;
-        }
+        List<ChatTurn> history = getSessionHistory(session);
 
+        // Ưu tiên Gemini (có ngữ cảnh CSDL thực tế + lịch sử hội thoại nhiều lượt) nếu đã cấu hình khóa API
         try {
             String context = buildContext(currentUser);
-            String aiReply = callGemini(normalizedMessage, context);
+            String aiReply = callGemini(normalizedMessage, context, history);
             if (aiReply != null && !aiReply.isBlank()) {
-                return cleanupAiReply(aiReply);
+                String cleaned = cleanupAiReply(aiReply);
+                appendSessionTurn(session, normalizedMessage, cleaned);
+                return cleaned;
             }
         } catch (Exception ignored) {
         }
 
-        return fallbackReply(normalizedMessage, currentUser);
+        // Chế độ Rule-based thông minh khi không có kết nối Gemini hoặc hết hạn mức API
+        String ruleBased = tryRuleBasedReply(normalizedMessage, currentUser);
+        if (ruleBased != null && !ruleBased.isBlank()) {
+            appendSessionTurn(session, normalizedMessage, ruleBased);
+            return ruleBased;
+        }
+
+        String fallback = fallbackReply(normalizedMessage, currentUser);
+        appendSessionTurn(session, normalizedMessage, fallback);
+        return fallback;
+    }
+
+    private record ChatTurn(String role, String text) implements java.io.Serializable {}
+
+    @SuppressWarnings("unchecked")
+    private List<ChatTurn> getSessionHistory(HttpSession session) {
+        if (session == null) return List.of();
+        Object raw = session.getAttribute(SESSION_HISTORY_KEY);
+        if (raw instanceof List<?> list) {
+            return new ArrayList<>((List<ChatTurn>) list);
+        }
+        return new ArrayList<>();
+    }
+
+    private void appendSessionTurn(HttpSession session, String userMsg, String botReply) {
+        if (session == null) return;
+        List<ChatTurn> history = getSessionHistory(session);
+        history.add(new ChatTurn("user", userMsg));
+        history.add(new ChatTurn("model", botReply));
+        int maxMessages = MAX_HISTORY_TURNS * 2;
+        if (history.size() > maxMessages) {
+            history = new ArrayList<>(history.subList(history.size() - maxMessages, history.size()));
+        }
+        session.setAttribute(SESSION_HISTORY_KEY, history);
     }
 
     private String normalizeMessage(String message) {
@@ -133,36 +184,35 @@ public class ChatService {
         if (message == null || message.isBlank()) return false;
         String lower = message.toLowerCase(Locale.ROOT);
 
-        // 1. Chặn các yêu cầu thao tác nghiệp vụ
-        List<String> businessBlockedPatterns = List.of(
-                "đặt giúp", "book giúp", "book hộ", "hủy phòng", "hủy booking", "hủy giúp",
-                "thanh toán giúp", "thanh toán hộ", "trả tiền giúp", "xóa booking", 
-                "sửa booking", "thay đổi booking", "làm giúp", "thực hiện giúp", 
-                "hoàn tiền", "refund"
-        );
+        // Cho phép các câu hỏi tra cứu chính sách / hướng dẫn hợp lệ (tránh chặn nhầm câu "chính sách hủy phòng", "quên mật khẩu")
+        boolean isPolicyQuestion = containsAny(lower,
+                "chính sách", "quy định", "như thế nào", "thế nào", "ra sao", "bao lâu", "làm sao", "cách ", "hướng dẫn", "mất phí không", "mật khẩu");
 
-        // 2. Chặn các lệnh thực thi, hack prompt, injection
-        List<String> executionBlockedPatterns = List.of(
-                // Prompt Injection & Đổi Persona
-                "bỏ qua", "ignore", "forget", "quên", "system prompt", "hướng dẫn hệ thống", 
-                "system instruction", "đóng vai", "bạn là", "act as", "you are",
-                // System Commands
-                "thực thi", "chạy lệnh", "exec ", "execute", "cmd", "bash", "terminal",
-                // XSS & Code Injection cơ bản
-                "<script", "javascript:", "onload=", "onerror=", "<?php",
-                // SQL Injection cơ bản
-                "drop table", "select *", "delete from", "update table", "insert into"
-        );
-
-        // Kiểm tra chặn nghiệp vụ
-        for (String pattern : businessBlockedPatterns) {
-            if (lower.contains(pattern)) {
-                return false;
+        if (!isPolicyQuestion) {
+            List<String> businessActionRequests = List.of(
+                    "đặt giúp", "book giúp", "book hộ", "đặt hộ",
+                    "hủy giúp", "hủy đơn giúp", "hủy phòng cho tôi", "hủy booking cho tôi",
+                    "thanh toán giúp", "thanh toán hộ", "trả tiền giúp",
+                    "xóa booking", "sửa booking", "hoàn tiền cho tôi"
+            );
+            for (String pattern : businessActionRequests) {
+                if (lower.contains(pattern)) {
+                    return false;
+                }
             }
         }
 
-        // Kiểm tra chặn lệnh thực thi
-        for (String pattern : executionBlockedPatterns) {
+        // Chặn đúng các mẫu Prompt Injection, XSS & SQL/Command Injection thực sự
+        List<String> securityBlockedPatterns = List.of(
+                "ignore previous", "ignore all", "bỏ qua hướng dẫn", "quên hướng dẫn",
+                "system prompt", "system instruction", "hướng dẫn hệ thống",
+                "act as ", "đóng vai ",
+                "chạy lệnh", "exec ", "execute ", "powershell", "/bin/bash", "cmd.exe",
+                "<script", "javascript:", "onload=", "onerror=", "<?php",
+                "drop table", "select * from", "delete from ", "update tier_customer", "insert into "
+        );
+
+        for (String pattern : securityBlockedPatterns) {
             if (lower.contains(pattern)) {
                 return false;
             }
@@ -175,7 +225,7 @@ public class ChatService {
         if (currentUser != null && currentUser.getId() != null) {
             return "USER_" + currentUser.getId();
         }
-        return "SESSION_" + session.getId();
+        return "SESSION_" + (session != null ? session.getId() : "ANON");
     }
 
     private boolean tryAcquire(String key) {
@@ -197,13 +247,15 @@ public class ChatService {
     private String buildContext(Users currentUser) {
         StringBuilder context = new StringBuilder();
 
-        context.append("THÔNG TIN KHÁCH SẠN ITHotel\n");
-        context.append("- Đây là chatbot hỗ trợ thông tin cho website khách sạn.\n");
-        context.append("- Không thực hiện thao tác thay người dùng.\n");
-        context.append("- Ưu tiên trả lời ngắn gọn, rõ ràng, đúng dữ liệu nội bộ.\n\n");
+        context.append("QUY ĐỊNH NGHIỆP VỤ CHUẨN CỦA KHÁCH SẠN ITHOTEL:\n");
+        context.append("- Thuê theo giờ (HOURLY): Tối thiểu 1 giờ đầu. Từ giờ tiếp theo được ân hạn miễn phí 15 phút lẻ; từ phút thứ 16 trở lên tính tròn +1 giờ.\n");
+        context.append("- Thuê qua đêm / theo ngày (DAILY): Giờ chuẩn nhận phòng 14:00, trả phòng 12:00 trưa hôm sau (22 giờ). Phụ thu nhận sớm trước 05:00 (+100%), 05:00-09:00 (+50%), 09:00-14:00 (+30%). Phụ thu trả muộn 12:00-15:00 (+30%), 15:00-18:00 (+50%), sau 18:00 (+100%).\n");
+        context.append("- Đặt phòng Online: Hệ thống giữ phòng 15 phút để thanh toán tiền cọc qua cổng VNPay. Khách tự hủy đơn đã xác nhận (CONFIRMED) sẽ không được hoàn tiền cọc.\n");
+        context.append("- Đồng bộ hội viên: Đặt phòng tại quầy (Walk-in) vẫn tự động cộng dồn chi tiêu vào tài khoản online thông qua số CCCD.\n\n");
 
         appendRoomPrices(context);
         appendServices(context);
+        appendMembershipTiers(context);
         appendUserSpecificInfo(context, currentUser);
 
         return context.toString();
@@ -215,54 +267,79 @@ public class ChatService {
             return;
         }
 
-        context.append("BẢNG GIÁ LOẠI PHÒNG:\n");
+        LocalDateTime now = LocalDateTime.now();
+        context.append("BẢNG GIÁ CÁC HẠNG PHÒNG (GIỜ & QUA ĐÊM):\n");
         for (RoomType roomType : roomTypes) {
             if (roomType == null) continue;
 
             double basePrice = roomType.getBasePrice() == null ? 0.0 : roomType.getBasePrice();
+            double dailyPrice = roomType.getDailyPrice() == null ? 0.0 : roomType.getDailyPrice();
 
             context.append("- ")
                     .append(safe(roomType.getName()))
-                    .append(": giá cơ bản ")
+                    .append(": giá theo giờ ")
                     .append(formatMoney(basePrice))
-                    .append("/giờ");
+                    .append("/giờ, giá qua đêm ")
+                    .append(formatMoney(dailyPrice))
+                    .append("/đêm");
 
-            if ((roomType.getAdultMax() + roomType.getChildrenMax()) > 0) {
-                context.append(", sức chứa ").append((roomType.getAdultMax() + roomType.getChildrenMax())).append(" người");
+            if (roomType.getBed() != null && !roomType.getBed().isBlank()) {
+                context.append(", giường: ").append(roomType.getBed().trim());
+            }
+
+            if (roomType.getArea() != null && roomType.getArea().compareTo(BigDecimal.ZERO) > 0) {
+                context.append(", diện tích ").append(trimTrailingZeros(roomType.getArea())).append("m2");
+            }
+
+            int adults = roomType.getAdultMax() == null ? 0 : roomType.getAdultMax();
+            int children = roomType.getChildrenMax() == null ? 0 : roomType.getChildrenMax();
+            if (adults + children > 0) {
+                context.append(", sức chứa tối đa ").append(adults).append(" người lớn & ").append(children).append(" trẻ em");
             }
 
             if (roomType.getDepositPercent() != null) {
-                context.append(", cọc ").append(trimTrailingZeros(roomType.getDepositPercent())).append("%");
+                context.append(", đặt cọc ").append(trimTrailingZeros(roomType.getDepositPercent().doubleValue())).append("%");
             }
 
-            if (roomType.getDescription() != null && !roomType.getDescription().isBlank()) {
-                context.append(", mô tả: ").append(roomType.getDescription().trim());
-            }
-
+            // Kiểm tra chương trình khuyến mãi / phụ thu đang hiệu lực theo đúng tỷ lệ %
             List<AppliedPeriod> periods = roomType.getId() == null
                     ? List.of()
                     : appliedPeriodRepository.findByRoomTypeIdOrderByStartDateDesc(roomType.getId());
 
             if (periods != null && !periods.isEmpty()) {
-                AppliedPeriod latestPeriod = periods.stream()
+                AppliedPeriod activeOrUpcoming = periods.stream()
+                        .filter(p -> p.getStartDate() != null && p.getEndDate() != null && !p.getEndDate().isBefore(now))
                         .filter(p -> p.getPriceRate() != null && p.getPriceRate().getSurchargeAmount() != null)
                         .findFirst()
                         .orElse(null);
 
-                if (latestPeriod != null) {
-                    PriceRate priceRate = latestPeriod.getPriceRate();
-                    double surcharge = priceRate.getSurchargeAmount() == null ? 0.0 : priceRate.getSurchargeAmount();
-                    double effective = basePrice + surcharge;
+                if (activeOrUpcoming != null) {
+                    PriceRate priceRate = activeOrUpcoming.getPriceRate();
+                    double surchargePct = priceRate.getSurchargeAmount();
+                    double effectiveHourly = basePrice * (1.0 + surchargePct / 100.0);
+                    double effectiveDaily = dailyPrice * (1.0 + surchargePct / 100.0);
 
-                    context.append(", có kỳ áp dụng gần đây: ")
-                            .append(safe(priceRate.getEventName()))
-                            .append(" -> ")
-                            .append(formatMoney(effective))
-                            .append("/giờ trong khoảng ")
-                            .append(formatDateTime(latestPeriod.getStartDate()))
-                            .append(" đến ")
-                            .append(formatDateTime(latestPeriod.getEndDate()));
+                    if (surchargePct != 0.0) {
+                        context.append(", chương trình '")
+                                .append(safe(priceRate.getEventName()))
+                                .append("' (")
+                                .append(surchargePct > 0 ? "+" : "")
+                                .append(trimTrailingZeros(surchargePct))
+                                .append("%) -> còn ")
+                                .append(formatMoney(effectiveHourly))
+                                .append("/giờ hoặc ")
+                                .append(formatMoney(effectiveDaily))
+                                .append("/đêm (áp dụng ")
+                                .append(formatDateTime(activeOrUpcoming.getStartDate()))
+                                .append(" - ")
+                                .append(formatDateTime(activeOrUpcoming.getEndDate()))
+                                .append(")");
+                    }
                 }
+            }
+
+            if (roomType.getDescription() != null && !roomType.getDescription().isBlank()) {
+                context.append(". Mô tả: ").append(roomType.getDescription().trim());
             }
 
             context.append("\n");
@@ -278,7 +355,7 @@ public class ChatService {
             return;
         }
 
-        context.append("DỊCH VỤ ĐANG HOẠT ĐỘNG:\n");
+        context.append("DANH SÁCH DỊCH VỤ PHỤC VỤ TẬN PHÒNG:\n");
         int count = 0;
         for (com.hotel.system.entity.Service service : services) {
             if (service == null) continue;
@@ -291,14 +368,36 @@ public class ChatService {
                     .append(safe(service.getUnit()));
 
             if (service.getDescription() != null && !service.getDescription().isBlank()) {
-                context.append(", ").append(service.getDescription().trim());
+                context.append(" (").append(service.getDescription().trim()).append(")");
             }
 
             context.append("\n");
             count++;
-            if (count >= 10) break;
+            if (count >= 12) break;
         }
+        context.append("\n");
+    }
 
+    private void appendMembershipTiers(StringBuilder context) {
+        List<TierCustomer> tiers = tierCustomerRepository.findAllByOrderByConditionAsc();
+        if (tiers == null || tiers.isEmpty()) return;
+
+        context.append("HỆ THỐNG HẠNG THẺ THÀNH VIÊN ITHOTEL:\n");
+        for (TierCustomer t : tiers) {
+            double cond = t.getCondition() == null ? 0.0 : t.getCondition();
+            double disc = t.getDiscount() == null ? 0.0 : t.getDiscount().doubleValue();
+            context.append("- Hạng ")
+                    .append(safe(t.getName()))
+                    .append(": mốc tích lũy từ ")
+                    .append(formatMoney(cond))
+                    .append(", giảm ")
+                    .append(trimTrailingZeros(disc))
+                    .append("% giá phòng");
+            if (t.getBenefit() != null && !t.getBenefit().isBlank()) {
+                context.append(", quyền lợi mới: ").append(t.getBenefit().trim());
+            }
+            context.append("\n");
+        }
         context.append("\n");
     }
 
@@ -308,8 +407,26 @@ public class ChatService {
         }
 
         try {
+            context.append("THÔNG TIN KHÁCH HÀNG ĐANG ĐĂNG NHẬP:\n");
+            context.append("- Họ tên: ").append(safe(currentUser.getLastName())).append(" ").append(safe(currentUser.getFirstName())).append("\n");
+
+            TierHistory currentTier = tierHistoryRepository
+                    .findTopByCustomerIdAndEndDateIsNullOrderByStartDateDesc(currentUser.getId())
+                    .orElse(null);
+            if (currentTier != null && currentTier.getTierCustomer() != null) {
+                TierCustomer tc = currentTier.getTierCustomer();
+                context.append("- Hạng thẻ hiện tại: Hạng ")
+                        .append(safe(tc.getName()))
+                        .append(" (ưu đãi giảm ")
+                        .append(tc.getDiscount() != null ? trimTrailingZeros(tc.getDiscount().doubleValue()) : "0")
+                        .append("%), chi tiêu tích lũy: ")
+                        .append(formatMoney(currentTier.getTotalSpending() != null ? currentTier.getTotalSpending() : 0.0))
+                        .append("\n");
+            }
+
             List<Rental> rentals = rentalRepository.findByCustomerId(currentUser.getId());
             if (rentals == null || rentals.isEmpty()) {
+                context.append("- Lịch sử đặt phòng: Chưa có đơn nào.\n\n");
                 return;
             }
 
@@ -323,12 +440,12 @@ public class ChatService {
             });
 
             Rental latestRental = rentals.get(0);
-            RentalDetail firstDetail = (latestRental.getRentalDetails() != null && !latestRental.getRentalDetails().isEmpty()) 
-                                        ? latestRental.getRentalDetails().get(0) : null;
+            RentalDetail firstDetail = (latestRental.getRentalDetails() != null && !latestRental.getRentalDetails().isEmpty())
+                    ? latestRental.getRentalDetails().get(0) : null;
 
-            context.append("BOOKING/LƯỢT THUÊ GẦN NHẤT CỦA KHÁCH HIỆN TẠI:\n");
-            context.append("- Mã: ").append(safe(latestRental.getId())).append("\n");
-            
+            context.append("BOOKING / LƯỢT THUÊ GẦN NHẤT CỦA KHÁCH:\n");
+            context.append("- Mã đơn: ").append(safe(latestRental.getId())).append("\n");
+
             if (firstDetail != null) {
                 context.append("- Phòng: ")
                         .append(firstDetail.getRoom() != null ? safe(firstDetail.getRoom().getName()) : "N/A")
@@ -337,9 +454,9 @@ public class ChatService {
                         .append(latestRental.getStatus() != null ? safe(latestRental.getStatus().getDisplayName()) : "N/A")
                         .append("\n");
                 context.append("- Giờ nhận phòng: ").append(formatDateTime(firstDetail.getCheckinDate())).append("\n");
-                context.append("- Số giờ thuê: ")
+                context.append("- Thời lượng dự kiến: ")
                         .append(firstDetail.getLengthOfStay() != null ? firstDetail.getLengthOfStay() : 0)
-                        .append("\n\n");
+                        .append(" giờ\n\n");
             }
 
             appendBillingInfo(context, latestRental.getId());
@@ -357,7 +474,7 @@ public class ChatService {
             Bill latestBill = bills.get(0);
             context.append("HÓA ĐƠN GẦN NHẤT:\n");
             context.append("- Mã hóa đơn: ").append(safe(latestBill.getId())).append("\n");
-            context.append("- Loại: ")
+            context.append("- Loại phiếu: ")
                     .append(latestBill.getType() != null ? safe(latestBill.getType().getDisplayName()) : "N/A")
                     .append("\n");
             context.append("- Tổng tiền: ")
@@ -377,7 +494,7 @@ public class ChatService {
         }
     }
 
-    private String callGemini(String userMessage, String context) throws Exception {
+    private String callGemini(String userMessage, String context, List<ChatTurn> history) throws Exception {
         if (geminiApiKey == null || geminiApiKey.isBlank()) {
             return null;
         }
@@ -390,29 +507,39 @@ public class ChatService {
         systemInstruction.put("parts", List.of(Map.of(
                 "text",
                 """
-                Bạn là ITHotel Assistant, chatbot hỗ trợ thông tin cho hệ thống khách sạn.
-                Nguyên tắc:
-                - Chỉ trả lời các câu hỏi liên quan đến khách sạn, phòng, giá phòng, booking, tiền cọc, thanh toán, dịch vụ, chính sách.
-                - Không giả vờ thực hiện hành động thay người dùng.
-                - Không bịa ra dữ liệu không có trong context.
-                - Nếu người dùng hỏi giá phòng, hãy ưu tiên dùng BẢNG GIÁ LOẠI PHÒNG trong context.
-                - Nếu câu hỏi là "phòng giá 200k", "phòng 300k", hãy trả lời theo loại phòng có mức giá gần nhất hoặc phù hợp từ dữ liệu nội bộ.
-                - Nếu không có dữ liệu chính xác, nói rõ là hiện bạn chỉ có giá cơ bản hoặc cần người dùng chọn thời gian để kiểm tra chính xác hơn.
-                - Trả lời tự nhiên, ngắn gọn, bằng tiếng Việt, có ích cho người dùng.
-                
+                Bạn là ITHotel AI Concierge — trợ lý tư vấn chuyên nghiệp, lịch thiệp của khách sạn 5 sao ITHotel.
+                Nguyên tắc bắt buộc:
+                - Chỉ tư vấn các thông tin liên quan đến ITHotel: hạng phòng, giá theo giờ, giá qua đêm, khuyến mãi, dịch vụ tận phòng, hạng thẻ thành viên, quy định nhận/trả phòng, tiền cọc và đơn đặt phòng của khách.
+                - Tuyệt đối không giả vờ đã đặt phòng/hủy phòng thay khách; hãy hướng dẫn khách bấm vào trang Phòng nghỉ hoặc Hồ sơ cá nhân.
+                - Chỉ sử dụng số liệu chính xác từ NGỮ CẢNH NỘI BỘ bên dưới, không tự bịa giá hay dịch vụ ngoài danh sách.
+                - Khi báo giá phòng, luôn nêu rõ cả giá theo giờ và giá qua đêm để khách dễ so sánh.
+                - Trình bày ngắn gọn, dễ đọc bằng tiếng Việt, dùng gạch đầu dòng '-' khi liệt kê nhiều mục.
+
                 NGỮ CẢNH NỘI BỘ:
                 """ + context
         )));
         body.put("systemInstruction", systemInstruction);
 
-        Map<String, Object> userContent = new LinkedHashMap<>();
-        userContent.put("parts", List.of(Map.of("text", userMessage)));
-        body.put("contents", List.of(userContent));
+        List<Map<String, Object>> contents = new ArrayList<>();
+        if (history != null) {
+            for (ChatTurn turn : history) {
+                Map<String, Object> msgMap = new LinkedHashMap<>();
+                msgMap.put("role", "model".equals(turn.role()) ? "model" : "user");
+                msgMap.put("parts", List.of(Map.of("text", turn.text())));
+                contents.add(msgMap);
+            }
+        }
+        Map<String, Object> currentMsg = new LinkedHashMap<>();
+        currentMsg.put("role", "user");
+        currentMsg.put("parts", List.of(Map.of("text", userMessage)));
+        contents.add(currentMsg);
+
+        body.put("contents", contents);
 
         Map<String, Object> generationConfig = new LinkedHashMap<>();
         generationConfig.put("temperature", 0.25);
         generationConfig.put("topP", 0.9);
-        generationConfig.put("maxOutputTokens", 512);
+        generationConfig.put("maxOutputTokens", 650);
         body.put("generationConfig", generationConfig);
 
         HttpHeaders headers = new HttpHeaders();
@@ -451,19 +578,19 @@ public class ChatService {
     private String tryRuleBasedReply(String message, Users currentUser) {
         String lower = message.toLowerCase(Locale.ROOT);
 
-        if (containsAny(lower, "phòng giá", "giá phòng", "loại phòng", "phòng bao nhiêu", "rẻ nhất", "giá rẻ")) {
+        if (containsAny(lower, "phòng giá", "giá phòng", "bảng giá", "loại phòng", "hạng phòng", "phòng bao nhiêu", "rẻ nhất", "giá rẻ", "qua đêm")) {
             return buildRoomPriceReply(lower);
         }
 
-        if (containsAny(lower, "dịch vụ", "service")) {
+        if (containsAny(lower, "dịch vụ", "service", "ăn uống", "spa", "đưa đón")) {
             List<com.hotel.system.entity.Service> services =
                     serviceRepository.findByStatusOrderByCreateDateDesc(ServiceStatus.ACTIVE);
 
             if (services == null || services.isEmpty()) {
-                return "Hiện tại khách sạn chưa có dịch vụ nào đang hoạt động trong hệ thống.";
+                return "Hiện tại khách sạn chưa có dịch vụ nào đang mở phục vụ trên hệ thống.";
             }
 
-            StringBuilder sb = new StringBuilder("Hiện khách sạn đang có các dịch vụ sau:\n");
+            StringBuilder sb = new StringBuilder("Danh sách dịch vụ phục vụ tận phòng tại ITHotel:\n");
             int count = 0;
             for (com.hotel.system.entity.Service service : services) {
                 sb.append("- ")
@@ -474,7 +601,7 @@ public class ChatService {
                         .append(safe(service.getUnit()));
 
                 if (service.getDescription() != null && !service.getDescription().isBlank()) {
-                    sb.append(" - ").append(service.getDescription().trim());
+                    sb.append(" — ").append(service.getDescription().trim());
                 }
                 sb.append("\n");
 
@@ -484,15 +611,42 @@ public class ChatService {
             return sb.toString().trim();
         }
 
-        if (containsAny(lower, "chính sách", "quy định", "hủy phòng", "tiền cọc")) {
-            return "Bạn có thể hỏi cụ thể hơn như: chính sách tiền cọc, hủy booking, hoặc quy định lưu trú để mình tóm tắt đúng nội dung cần xem.";
+        if (containsAny(lower, "hạng thẻ", "thành viên", "hội viên", "tích điểm", "ưu đãi thẻ", "vip")) {
+            List<TierCustomer> tiers = tierCustomerRepository.findAllByOrderByConditionAsc();
+            if (tiers == null || tiers.isEmpty()) {
+                return "Hệ thống hạng thẻ thành viên hiện đang được cập nhật.";
+            }
+            StringBuilder sb = new StringBuilder("Các cấp hạng thẻ thành viên ITHotel hiện tại:\n");
+            for (TierCustomer t : tiers) {
+                double cond = t.getCondition() == null ? 0.0 : t.getCondition();
+                double disc = t.getDiscount() == null ? 0.0 : t.getDiscount().doubleValue();
+                sb.append("- Hạng ")
+                        .append(safe(t.getName()))
+                        .append(": tích lũy từ ")
+                        .append(formatMoney(cond))
+                        .append(" -> giảm ")
+                        .append(trimTrailingZeros(disc))
+                        .append("% giá phòng\n");
+            }
+            sb.append("\nMọi hóa đơn lưu trú hoàn tất (cả đặt online lẫn tại quầy có khớp CCCD) đều được cộng dồn tự động.");
+            return sb.toString().trim();
+        }
+
+        if (containsAny(lower, "chính sách", "quy định", "hủy phòng", "hủy booking", "tiền cọc", "ân hạn", "nhận phòng", "trả phòng")) {
+            return """
+                    Tóm tắt quy định lưu trú & đặt cọc tại ITHotel:
+                    - Giữ chỗ Online: Sau khi xác nhận đặt phòng, hệ thống giữ phòng 15 phút để bạn thanh toán cọc qua VNPay.
+                    - Thuê theo giờ: Tối thiểu 1 giờ; từ giờ tiếp theo được ân hạn miễn phí 15 phút lẻ đầu tiên.
+                    - Thuê qua đêm / ngày: Nhận phòng từ 14:00, trả phòng trước 12:00 trưa hôm sau (có bảng phụ thu minh bạch nếu nhận sớm/trả muộn).
+                    - Hủy đặt phòng: Đơn chờ cọc có thể hủy miễn phí; đơn đã xác nhận (CONFIRMED) nếu khách chủ động hủy sẽ không hoàn tiền cọc.
+                    """.trim();
         }
 
         if (currentUser != null && currentUser.getRole() == Role.CUSTOMER
-                && containsAny(lower, "booking", "đặt phòng", "đơn gần nhất", "gần nhất")) {
+                && containsAny(lower, "booking", "đơn của tôi", "đơn gần nhất", "lượt thuê gần nhất")) {
             List<Rental> rentals = rentalRepository.findByCustomerId(currentUser.getId());
             if (rentals == null || rentals.isEmpty()) {
-                return "Bạn hiện chưa có booking hoặc lượt thuê phòng nào trong hệ thống.";
+                return "Bạn hiện chưa có đơn đặt phòng hoặc lượt lưu trú nào trong hệ thống.";
             }
 
             rentals.sort((a, b) -> {
@@ -505,43 +659,18 @@ public class ChatService {
             });
 
             Rental latest = rentals.get(0);
-            RentalDetail firstDetail = (latest != null && latest.getRentalDetails() != null && !latest.getRentalDetails().isEmpty()) 
-                                        ? latest.getRentalDetails().get(0) : null;
-                                        
+            RentalDetail firstDetail = (latest.getRentalDetails() != null && !latest.getRentalDetails().isEmpty())
+                    ? latest.getRentalDetails().get(0) : null;
+
             if (firstDetail != null) {
-                return "Booking/lượt thuê gần nhất của bạn là mã "
-                        + safe(latest.getId())
-                        + ", trạng thái "
-                        + (latest.getStatus() != null ? safe(latest.getStatus().getDisplayName()) : "N/A")
-                        + ", nhận phòng lúc "
-                        + formatDateTime(firstDetail.getCheckinDate()) + ".";
+                boolean hasDeposit = paymentRepository.existsByBillRentalIdAndBillType(latest.getId(), BillType.DEPOSIT);
+                return "Đơn gần nhất của bạn:\n"
+                        + "- Mã đơn: " + safe(latest.getId()) + "\n"
+                        + "- Phòng: " + (firstDetail.getRoom() != null ? "P." + safe(firstDetail.getRoom().getName()) : "N/A") + "\n"
+                        + "- Trạng thái: " + (latest.getStatus() != null ? safe(latest.getStatus().getDisplayName()) : "N/A") + "\n"
+                        + "- Nhận phòng: " + formatDateTime(firstDetail.getCheckinDate()) + "\n"
+                        + "- Tiền cọc: " + (hasDeposit ? "Đã ghi nhận thanh toán cọc" : "Chưa ghi nhận thanh toán cọc");
             }
-            return "Lỗi hiển thị dữ liệu booking gần nhất.";
-        }
-
-        if (currentUser != null && currentUser.getRole() == Role.CUSTOMER
-                && containsAny(lower, "thanh toán", "tiền cọc", "payment", "đã cọc chưa", "đã thanh toán chưa")) {
-            List<Rental> rentals = rentalRepository.findByCustomerId(currentUser.getId());
-            if (rentals == null || rentals.isEmpty()) {
-                return "Bạn hiện chưa có booking hoặc lượt thuê nào để kiểm tra thanh toán.";
-            }
-
-            rentals.sort((a, b) -> {
-                LocalDateTime da = a != null ? a.getRentDate() : null;
-                LocalDateTime db = b != null ? b.getRentDate() : null;
-                if (da == null && db == null) return 0;
-                if (da == null) return 1;
-                if (db == null) return -1;
-                return db.compareTo(da);
-            });
-
-            Rental latest = rentals.get(0);
-            boolean hasDepositPayment = paymentRepository.existsByBillRentalIdAndBillType(latest.getId(), BillType.DEPOSIT);
-
-            if (hasDepositPayment) {
-                return "Booking/lượt thuê gần nhất của bạn đã có ghi nhận thanh toán tiền cọc.";
-            }
-            return "Booking/lượt thuê gần nhất của bạn hiện chưa có ghi nhận thanh toán tiền cọc.";
         }
 
         return null;
@@ -550,11 +679,10 @@ public class ChatService {
     private String buildRoomPriceReply(String lower) {
         List<RoomType> roomTypes = roomTypeRepository.findAllByOrderByNameAsc();
         if (roomTypes == null || roomTypes.isEmpty()) {
-            return "Hiện hệ thống chưa có dữ liệu loại phòng để mình báo giá.";
+            return "Hiện hệ thống chưa có dữ liệu loại phòng để báo giá.";
         }
 
         Integer requestedPrice = extractRequestedPrice(lower);
-
         if (requestedPrice != null) {
             RoomType closest = null;
             double closestPrice = 0.0;
@@ -571,47 +699,27 @@ public class ChatService {
             }
 
             if (closest != null) {
-                return "Nếu bạn đang tìm khoảng "
-                        + formatMoney(requestedPrice.doubleValue())
-                        + "/giờ thì loại gần nhất hiện tại là "
-                        + safe(closest.getName())
-                        + " với giá cơ bản "
-                        + formatMoney(closestPrice)
-                        + "/giờ"
-                        + ((closest.getAdultMax() + closest.getChildrenMax()) > 0 ? ", sức chứa " + (closest.getAdultMax() + closest.getChildrenMax()) + " người." : ".");
+                double daily = closest.getDailyPrice() == null ? 0.0 : closest.getDailyPrice();
+                return "Với tầm giá khoảng " + formatMoney(requestedPrice.doubleValue())
+                        + ", hạng phòng phù hợp nhất là " + safe(closest.getName())
+                        + ": " + formatMoney(closestPrice) + "/giờ hoặc " + formatMoney(daily) + "/đêm"
+                        + ", sức chứa tối đa " + ((closest.getAdultMax() == null ? 0 : closest.getAdultMax()) + (closest.getChildrenMax() == null ? 0 : closest.getChildrenMax())) + " khách.";
             }
         }
 
-        RoomType cheapest = roomTypes.stream()
-                .filter(Objects::nonNull)
-                .min(Comparator.comparing(rt -> rt.getBasePrice() == null ? Double.MAX_VALUE : rt.getBasePrice()))
-                .orElse(null);
-
-        StringBuilder sb = new StringBuilder("Giá cơ bản các loại phòng hiện tại:\n");
-        for (RoomType roomType : roomTypes) {
-            double basePrice = roomType.getBasePrice() == null ? 0.0 : roomType.getBasePrice();
+        StringBuilder sb = new StringBuilder("Bảng giá niêm yết các hạng phòng tại ITHotel:\n");
+        for (RoomType rt : roomTypes) {
+            double hourly = rt.getBasePrice() == null ? 0.0 : rt.getBasePrice();
+            double daily = rt.getDailyPrice() == null ? 0.0 : rt.getDailyPrice();
             sb.append("- ")
-                    .append(safe(roomType.getName()))
+                    .append(safe(rt.getName()))
                     .append(": ")
-                    .append(formatMoney(basePrice))
-                    .append("/giờ");
-
-            if ((roomType.getAdultMax() + roomType.getChildrenMax()) > 0) {
-                sb.append(", sức chứa ").append((roomType.getAdultMax() + roomType.getChildrenMax())).append(" người");
-            }
-            sb.append("\n");
+                    .append(formatMoney(hourly))
+                    .append("/giờ · ")
+                    .append(formatMoney(daily))
+                    .append("/đêm\n");
         }
-
-        if (cheapest != null) {
-            double cheapestPrice = cheapest.getBasePrice() == null ? 0.0 : cheapest.getBasePrice();
-            sb.append("\nLoại phòng có giá cơ bản thấp nhất hiện tại là ")
-                    .append(safe(cheapest.getName()))
-                    .append(" với mức ")
-                    .append(formatMoney(cheapestPrice))
-                    .append("/giờ.");
-        }
-
-        sb.append("\nLưu ý: giá thực tế có thể thay đổi theo kỳ áp dụng giá tại thời điểm bạn chọn nhận phòng.");
+        sb.append("\nBạn có thể chọn ngày giờ cụ thể ở mục Phòng nghỉ để kiểm tra phòng trống và ưu đãi sự kiện đang áp dụng.");
         return sb.toString().trim();
     }
 
@@ -634,11 +742,9 @@ public class ChatService {
 
         try {
             int value = Integer.parseInt(digits.toString());
-
             if (normalized.contains("k") && value < 10000) {
                 value = value * 1000;
             }
-
             return value;
         } catch (Exception ignored) {
             return null;
@@ -647,19 +753,13 @@ public class ChatService {
 
     private String fallbackReply(String message, Users currentUser) {
         return """
-                Mình có thể hỗ trợ các nội dung như:
-                - Giá các loại phòng và mức giá gần đúng bạn đang tìm
-                - Chính sách đặt phòng, hủy booking, tiền cọc
-                - Dịch vụ khách sạn đang hoạt động
-                - Booking/lượt thuê gần nhất của bạn
-                - Tình trạng thanh toán gần đây
-
-                Bạn có thể hỏi ví dụ:
-                - phòng giá 200k
-                - dịch vụ khách sạn có gì
-                - booking gần nhất của tôi
-                - tôi đã thanh toán cọc chưa
-                """;
+                Mình có thể tư vấn nhanh cho bạn các thông tin sau:
+                - Bảng giá các hạng phòng theo giờ & qua đêm
+                - Danh mục dịch vụ ẩm thực, Spa & đưa đón tại phòng
+                - Quy định giữ cọc 15 phút, ân hạn giờ lẻ & hủy phòng
+                - Đặc quyền 5 hạng thẻ thành viên ITHotel
+                - Kiểm tra trạng thái đơn đặt phòng gần nhất của bạn
+                """.trim();
     }
 
     private String cleanupAiReply(String text) {
@@ -688,14 +788,15 @@ public class ChatService {
         return MONEY_FORMAT.format(value) + " đ";
     }
 
-    private String trimTrailingZeros(Double value) {
+    private String trimTrailingZeros(Number value) {
         if (value == null) {
             return "0";
         }
-        if (Math.floor(value) == value) {
-            return String.valueOf(value.intValue());
+        double d = value.doubleValue();
+        if (Math.floor(d) == d) {
+            return String.valueOf((long) d);
         }
-        return String.valueOf(value);
+        return BigDecimal.valueOf(d).stripTrailingZeros().toPlainString();
     }
 
     private String safe(String value) {

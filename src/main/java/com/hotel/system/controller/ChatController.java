@@ -23,20 +23,26 @@ public class ChatController {
 
     @PostMapping
     public ResponseEntity<?> chat(@RequestBody Map<String, String> body,
-                                    HttpSession session) {
+                                  HttpSession session) {
         String message = body.getOrDefault("message", "");
         Users currentUser = securityUtils.getCurrentUser();
-         
+
         if (currentUser != null && currentUser.getRole() != Role.CUSTOMER) {
             Map<String, Object> errorResult = new HashMap<>();
-            errorResult.put("reply", "Xin lỗi, chatbot hỗ trợ AI chỉ dành cho khách hàng.");
+            errorResult.put("reply", "Tài khoản nhân sự nội bộ không sử dụng kênh tư vấn khách hàng này. Vui lòng dùng tài khoản Khách hàng hoặc chế độ khách vãng lai.");
             return ResponseEntity.status(HttpStatus.FORBIDDEN).body(errorResult);
         }
-        
+
         String reply = chatService.reply(message, currentUser, session);
         Map<String, Object> result = new HashMap<>();
         result.put("reply", reply);
 
         return ResponseEntity.ok(result);
+    }
+
+    @PostMapping("/reset")
+    public ResponseEntity<?> resetConversation(HttpSession session) {
+        chatService.clearHistory(session);
+        return ResponseEntity.ok(Map.of("message", "Đã làm mới cuộc trò chuyện."));
     }
 }

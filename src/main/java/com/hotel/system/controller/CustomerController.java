@@ -105,42 +105,45 @@ public class CustomerController {
         Set<String> luxuryRoomTypeIds = luxuryRoomTypes.stream().map(item -> item.roomType().getId()).filter(StringUtils::hasText).collect(Collectors.toSet());
         List<HomeRoomTypeView> budgetRoomTypes = roomTypesByPriceAsc.stream().filter(item -> !luxuryRoomTypeIds.contains(item.roomType().getId())).limit(3).toList();
 
-        List<Map<String, Object>> responseLuxury = new ArrayList<>();
-        for (HomeRoomTypeView view : luxuryRoomTypes) {
-            RoomType rt = view.roomType();
-            Map<String, Object> r = new HashMap<>();
-            r.put("id", rt.getId());
-            r.put("name", rt.getName());
-            r.put("bed", rt.getBed());
-            r.put("description", rt.getDescription());
-            r.put("adultMax", rt.getAdultMax());
-            r.put("childrenMax", rt.getChildrenMax());
-            r.put("area", rt.getArea());
-            r.put("dailyPrice", rt.getDailyPrice());
-            r.put("roomAmenities", rt.getRoomAmenities());
-            r.put("displayPrice", view.displayPrice());
-            r.put("basePrice", view.basePrice());
-            r.put("eventName", view.eventName());
-            r.put("surchargeAmount", view.surchargeAmount());
-
-            List<String> typeImages = roomRepository.findByRoomTypeId(rt.getId()).stream()
-                    .flatMap(room -> customerHelperService.getRoomGalleryPaths(room).stream())
-                    .filter(img -> img != null && !img.contains("default_room.jpg"))
-                    .distinct()
-                    .collect(Collectors.toList());
-            if (typeImages.isEmpty()) {
-                typeImages.add("/image/default_room.jpg");
-            }
-            r.put("images", typeImages);
-
-            responseLuxury.add(r);
-        }
+        List<Map<String, Object>> responseLuxury = luxuryRoomTypes.stream().map(this::buildHomeRoomTypeMap).toList();
+        List<Map<String, Object>> responseBudget = budgetRoomTypes.stream().map(this::buildHomeRoomTypeMap).toList();
 
         return ResponseEntity.ok(Map.of(
             "roomTypes", roomTypeRepository.findAll().stream().sorted(Comparator.comparing(RoomType::getName)).toList(),
             "luxuryRoomTypes", responseLuxury,
-            "budgetRoomTypes", budgetRoomTypes
+            "budgetRoomTypes", responseBudget,
+            "tierCustomers", tierCustomerRepository.findAllByOrderByConditionAsc()
         ));
+    }
+
+    private Map<String, Object> buildHomeRoomTypeMap(HomeRoomTypeView view) {
+        RoomType rt = view.roomType();
+        Map<String, Object> r = new HashMap<>();
+        r.put("id", rt.getId());
+        r.put("name", rt.getName());
+        r.put("bed", rt.getBed());
+        r.put("description", rt.getDescription());
+        r.put("adultMax", rt.getAdultMax());
+        r.put("childrenMax", rt.getChildrenMax());
+        r.put("area", rt.getArea());
+        r.put("dailyPrice", rt.getDailyPrice());
+        r.put("depositPercent", rt.getDepositPercent());
+        r.put("roomAmenities", rt.getRoomAmenities());
+        r.put("displayPrice", view.displayPrice());
+        r.put("basePrice", view.basePrice());
+        r.put("eventName", view.eventName());
+        r.put("surchargeAmount", view.surchargeAmount());
+
+        List<String> typeImages = roomRepository.findByRoomTypeId(rt.getId()).stream()
+                .flatMap(room -> customerHelperService.getRoomGalleryPaths(room).stream())
+                .filter(img -> img != null && !img.contains("default_room.jpg"))
+                .distinct()
+                .collect(Collectors.toList());
+        if (typeImages.isEmpty()) {
+            typeImages.add("/image/default_room.jpg");
+        }
+        r.put("images", typeImages);
+        return r;
     }
 
     @GetMapping("/api/public/rooms")
