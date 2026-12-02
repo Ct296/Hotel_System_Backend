@@ -1,5 +1,7 @@
 package com.hotel.system.controller;
 
+import com.hotel.system.dto.ai.ReviewAiAnalysisRecord;
+import com.hotel.system.dto.ai.ReviewAiInferenceResult;
 import com.hotel.system.entity.*;
 import com.hotel.system.entity.enums.AccountState;
 import com.hotel.system.entity.enums.Role;
@@ -9,6 +11,8 @@ import com.hotel.system.service.CustomerDashboardService;
 import com.hotel.system.service.CustomerTierService;
 import com.hotel.system.service.ai.ReviewAiExportService;
 import com.hotel.system.service.ai.ReviewAiDashboardService;
+import com.hotel.system.service.ai.ReviewAiInferenceClient;
+import com.hotel.system.service.ai.ReviewAiJsonlStorageService;
 import com.hotel.system.util.AppUtils;
 import lombok.RequiredArgsConstructor;
 import org.springframework.http.HttpStatus;
@@ -18,7 +22,6 @@ import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.security.core.userdetails.UserDetails;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.bind.annotation.*;
-import com.hotel.system.service.ai.ReviewAiInferenceClient;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
@@ -42,6 +45,8 @@ public class ManagerCustomerController {
     private final ManagerRepository managerRepository;
     private final ReviewAiExportService reviewAiExportService;
     private final ReviewAiDashboardService reviewAiDashboardService;
+    private final ReviewAiJsonlStorageService reviewAiJsonlStorageService;
+    private final ReviewAiInferenceClient reviewAiInferenceClient;
     private final CustomerDashboardService customerDashboardService;
     private final AdminAccountService adminAccountService;
     private final AccountStatusRepository accountStatusRepository;
@@ -125,6 +130,7 @@ public class ManagerCustomerController {
 
         ReviewAiDashboardService.ReviewAiDashboardSummary aiSummary = reviewAiDashboardService.buildSummary();
         response.put("aiSummary", aiSummary);
+        response.put("aiRecordsByReviewId", reviewAiJsonlStorageService.loadAllByReviewId());
 
         return ResponseEntity.ok(response);
     }
@@ -203,18 +209,26 @@ public class ManagerCustomerController {
     @PostMapping("/ai/analyze-single")
     public ResponseEntity<?> analyzeSingleReview(@RequestBody Map<String, String> payload) {
         if (!hasCustomerAccess()) return ResponseEntity.status(HttpStatus.FORBIDDEN).build();
+        String text = payload.getOrDefault("text", "");
+        String reviewId = payload.get("reviewId");
         try {
-            String text = payload.getOrDefault("text", "");
-            org.springframework.web.client.RestTemplate restTemplate = new org.springframework.web.client.RestTemplate();
-            java.util.Map response = restTemplate.postForObject(
-                    "http://localhost:8000/api/analyze", 
-                    java.util.Map.of("text", text), 
-                    java.util.Map.class
-            );
-            
-            return ResponseEntity.ok(response);
+            ReviewAiInferenceResult result = reviewAiInferenceClient.analyze(text);
+            return ResponseEntity.ok(result);
         } catch (Exception e) {
-            return ResponseEntity.badRequest().body(java.util.Map.of("error", "Lỗi kết nối Server AI: " + e.getMessage()));
+            if (reviewId != null && !reviewId.isBlank()) {
+                ReviewAiAnalysisRecord cached = reviewAiJsonlStorageService.loadAllByReviewId().get(reviewId);
+                if (cached != null) {
+                    Map<String, Object> fallback = new HashMap<>();
+                    fallback.put("raw_text", cached.rawText() != null ? cached.rawText() : cached.reviewText());
+                    fallback.put("normalized_text", cached.normalizedText());
+                    fallback.put("aspect_labels", cached.aspectLabels() != null ? cached.aspectLabels() : List.of());
+                    fallback.put("final_label", cached.finalLabel());
+                    fallback.put("analyzed_at", cached.analyzedAt());
+                    fallback.put("from_cache", true);
+                    return ResponseEntity.ok(fallback);
+                }
+            }
+            return ResponseEntity.badRequest().body(Map.of("error", "Lỗi kết nối Server AI: " + e.getMessage()));
         }
     }
 

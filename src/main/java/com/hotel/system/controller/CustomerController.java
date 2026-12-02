@@ -16,6 +16,10 @@ import jakarta.servlet.http.HttpServletResponse;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.data.domain.Page;
+import org.springframework.data.domain.PageRequest;
+import org.springframework.data.domain.Pageable;
+import org.springframework.data.domain.Sort;
 import org.springframework.format.annotation.DateTimeFormat;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
@@ -216,8 +220,71 @@ public class CustomerController {
     }
 
     @GetMapping("/api/public/feedback")
-    public ResponseEntity<?> getAllFeedback() {
-        return ResponseEntity.ok(reviewRepository.findAllByOrderByUpdateDateDesc());
+    public ResponseEntity<?> getAllFeedback(
+            @RequestParam(required = false) Integer page,
+            @RequestParam(required = false) Integer size,
+            @RequestParam(required = false) Integer rate,
+            @RequestParam(required = false, defaultValue = "NEWEST") String sort
+    ) {
+        // Giữ tương thích ngược cho Trang chủ (Home.vue) khi không truyền tham số phân trang
+        if (page == null && size == null) {
+            return ResponseEntity.ok(reviewRepository.findAllByOrderByUpdateDateDesc());
+        }
+
+        int safePage = Math.max(0, page != null ? page : 0);
+        int safeSize = Math.min(20, Math.max(1, size != null ? size : 5));
+
+        Sort sortSpec = switch (sort != null ? sort.toUpperCase(Locale.ROOT) : "NEWEST") {
+            case "OLDEST" -> Sort.by(Sort.Direction.ASC, "updateDate");
+            case "RATE_DESC" -> Sort.by(Sort.Order.desc("rate"), Sort.Order.desc("updateDate"));
+            case "RATE_ASC" -> Sort.by(Sort.Order.asc("rate"), Sort.Order.desc("updateDate"));
+            default -> Sort.by(Sort.Direction.DESC, "updateDate");
+        };
+
+        // Phân trang bằng Offset (LIMIT = safeSize, OFFSET = safePage * safeSize)
+        Pageable pageable = PageRequest.of(safePage, safeSize, sortSpec);
+        Page<Review> reviewPage = (rate != null && rate >= 1 && rate <= 5)
+                ? reviewRepository.findByRate(rate, pageable)
+                : reviewRepository.findAll(pageable);
+
+        Map<String, Long> starCounts = new LinkedHashMap<>();
+        for (int star = 5; star >= 1; star--) {
+            starCounts.put(String.valueOf(star), 0L);
+        }
+        long totalAllReviews = 0L;
+        for (Object[] row : reviewRepository.countGroupByRate()) {
+            if (row[0] != null && row[1] != null) {
+                int starKey = ((Number) row[0]).intValue();
+                long cnt = ((Number) row[1]).longValue();
+                if (starKey >= 1 && starKey <= 5) {
+                    starCounts.put(String.valueOf(starKey), cnt);
+                }
+                totalAllReviews += cnt;
+            }
+        }
+
+        Double avgRaw = reviewRepository.getAverageRating();
+        double averageRating = totalAllReviews > 0 && avgRaw != null
+                ? Math.round(avgRaw * 10.0) / 10.0
+                : 5.0;
+
+        Map<String, Object> summary = new LinkedHashMap<>();
+        summary.put("totalReviews", totalAllReviews);
+        summary.put("averageRating", averageRating);
+        summary.put("starCounts", starCounts);
+
+        Map<String, Object> response = new LinkedHashMap<>();
+        response.put("items", reviewPage.getContent());
+        response.put("page", reviewPage.getNumber());
+        response.put("size", reviewPage.getSize());
+        response.put("offset", pageable.getOffset());
+        response.put("totalItems", reviewPage.getTotalElements());
+        response.put("totalPages", reviewPage.getTotalPages());
+        response.put("hasNext", reviewPage.hasNext());
+        response.put("hasPrevious", reviewPage.hasPrevious());
+        response.put("summary", summary);
+
+        return ResponseEntity.ok(response);
     }
 
     @PostMapping("/api/customer/booking/calculate")
