@@ -75,7 +75,7 @@ public class ManagerCustomerController {
                 .toList();
         if (statuses.isEmpty()) return null;
         AccountStatus latestStatus = statuses.get(statuses.size() - 1);
-        if (latestStatus.getName() == AccountState.LOCKED
+        if (latestStatus.getName() != AccountState.ACTIVE
                 && latestStatus.getEndTime() != null
                 && latestStatus.getEndTime().isBefore(LocalDateTime.now())) {
             return null;

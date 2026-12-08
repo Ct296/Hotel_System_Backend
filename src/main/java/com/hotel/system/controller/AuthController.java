@@ -5,12 +5,14 @@ import com.hotel.system.entity.Account;
 import com.hotel.system.entity.AccountStatus;
 import com.hotel.system.entity.Users;
 import com.hotel.system.entity.enums.AccountState;
+import com.hotel.system.entity.enums.WorkingStatus;
 import com.hotel.system.repository.AccountRepository;
 import com.hotel.system.repository.AccountStatusRepository;
 import com.hotel.system.repository.ManagerRepository;
 import com.hotel.system.repository.StaffRepository;
 import com.hotel.system.repository.UsersRepository;
 import com.hotel.system.security.JwtTokenProvider;
+import com.hotel.system.service.AdminAccountService;
 import com.hotel.system.service.AuthService;
 import com.hotel.system.service.LoginAttemptService;
 import com.hotel.system.util.AppUtils;
@@ -30,6 +32,8 @@ import org.springframework.security.core.userdetails.UserDetails;
 import org.springframework.web.bind.annotation.*;
 import com.fasterxml.jackson.annotation.JsonProperty;
 
+import java.time.LocalDateTime;
+import java.time.format.DateTimeFormatter;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Optional;
@@ -43,6 +47,7 @@ public class AuthController {
     private final AccountRepository accountRepository;
     private final AccountStatusRepository accountStatusRepository;
     private final AuthService authService;
+    private final AdminAccountService adminAccountService;
     private final JwtTokenProvider jwtTokenProvider;
     private final ManagerRepository managerRepository;
     private final StaffRepository staffRepository;
@@ -84,18 +89,24 @@ public class AuthController {
         }
 
         if (roleName.equals("STAFF")) {
-            boolean isResigned = staffRepository.findById(user.getId())
-                    .map(staff -> staff.getWorkingStatus() == com.hotel.system.entity.enums.WorkingStatus.RESIGNED)
-                    .orElse(false);
-            if (isResigned) {
+            WorkingStatus workingStatus = staffRepository.findById(user.getId())
+                    .map(staff -> staff.getWorkingStatus())
+                    .orElse(WorkingStatus.WORKING);
+            if (workingStatus == WorkingStatus.RESIGNED) {
                 return ResponseEntity.status(HttpStatus.FORBIDDEN).body(Map.of("error", "Tài khoản của bạn đã bị vô hiệu hóa do đã nghỉ việc."));
             }
+            if (workingStatus != WorkingStatus.WORKING) {
+                return ResponseEntity.status(HttpStatus.FORBIDDEN).body(Map.of("error", "Tài khoản của bạn đang tạm ngưng truy cập do bị đình chỉ công tác."));
+            }
         } else if (roleName.equals("MANAGER")) {
-            boolean isResigned = managerRepository.findById(user.getId())
-                    .map(manager -> manager.getWorkingStatus() == com.hotel.system.entity.enums.WorkingStatus.RESIGNED)
-                    .orElse(false);
-            if (isResigned) {
+            WorkingStatus workingStatus = managerRepository.findById(user.getId())
+                    .map(manager -> manager.getWorkingStatus())
+                    .orElse(WorkingStatus.WORKING);
+            if (workingStatus == WorkingStatus.RESIGNED) {
                 return ResponseEntity.status(HttpStatus.FORBIDDEN).body(Map.of("error", "Tài khoản của bạn đã bị vô hiệu hóa do đã nghỉ việc."));
+            }
+            if (workingStatus != WorkingStatus.WORKING) {
+                return ResponseEntity.status(HttpStatus.FORBIDDEN).body(Map.of("error", "Tài khoản của bạn đang tạm ngưng truy cập do bị đình chỉ công tác."));
             }
         }
 
@@ -113,12 +124,31 @@ public class AuthController {
 
         Optional<AccountStatus> latestStatusOpt = accountStatusRepository
                 .findTopByAccountIdOrderByStartTimeDesc(account.getUser().getId());
-                
-        if (latestStatusOpt.isPresent() && latestStatusOpt.get().getName() == AccountState.LOCKED) {
-            String lockReason = latestStatusOpt.get().getReason();
-            return ResponseEntity.status(HttpStatus.FORBIDDEN).body(Map.of(
-                    "error", "Tài khoản hiện đang bị khóa." + (lockReason != null && !lockReason.isBlank() ? " Lý do: " + lockReason : "")
-            ));
+
+        if (latestStatusOpt.isPresent()) {
+            AccountStatus latestStatus = latestStatusOpt.get();
+            LocalDateTime now = LocalDateTime.now();
+
+            if (latestStatus.getName() != AccountState.ACTIVE
+                    && latestStatus.getEndTime() != null
+                    && !latestStatus.getEndTime().isAfter(now)) {
+                adminAccountService.updateAccountStatus(
+                        user.getId(),
+                        AccountState.ACTIVE,
+                        null,
+                        "Hệ thống tự động mở khóa khi hết thời hạn khóa tạm thời"
+                );
+            } else if (latestStatus.getName() == AccountState.LOCKED) {
+                String lockReason = latestStatus.getReason();
+                String unlockInfo = latestStatus.getEndTime() != null
+                        ? " Mở khóa sau: " + latestStatus.getEndTime().format(DateTimeFormatter.ofPattern("HH:mm dd/MM/yyyy")) + "."
+                        : "";
+                return ResponseEntity.status(HttpStatus.FORBIDDEN).body(Map.of(
+                        "error", "Tài khoản hiện đang bị khóa."
+                                + (lockReason != null && !lockReason.isBlank() ? " Lý do: " + lockReason + "." : "")
+                                + unlockInfo
+                ));
+            }
         }
 
         if (PasswordUtils.isLegacyPlainText(account.getPassword())) {

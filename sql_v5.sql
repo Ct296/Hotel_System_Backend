@@ -20,7 +20,7 @@ INSERT INTO AMENITY (AMENITY_ID, AMENITY_Name) VALUES
     ('AME0000006', 'Bồn tắm nằm ngâm hoa hồng'),
     ('AME0000007', 'Ban công Panorama toàn cảnh'),
     ('AME0000008', 'Két sắt vân tay an toàn'),
-    ('AME0000009', 'Ghế tình yêu Tantra cao cấp'),
+    ('AME0000009', 'Ghế Tantra cao cấp'),
     ('AME0000010', 'Bàn làm việc Tổng tài & Ghế công thái học'),
     ('AME0000011', 'Bồn tắm sục Jacuzzi đôi'),
     ('AME0000012', 'Máy pha cà phê viên nén Espresso'),
