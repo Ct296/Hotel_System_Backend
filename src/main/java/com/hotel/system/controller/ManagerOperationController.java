@@ -662,4 +662,12 @@ public class ManagerOperationController {
 
         return ResponseEntity.ok(stats);
     }
+
+    @GetMapping("/rentals")
+    public ResponseEntity<?> getAllRentalsForManager() {
+        if (!hasOperationAccess()) {
+            return ResponseEntity.status(HttpStatus.FORBIDDEN).body(Map.of("error", "Access Denied"));
+        }
+        return ResponseEntity.ok(managerOperationService.getManagerRentalsOverview());
+    }
 }
